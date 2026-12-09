@@ -84,54 +84,88 @@ func results(_ entries: [AppEntry], _ query: String) -> [AppEntry] {
 final class Index {
     private(set) var entries: [AppEntry] = []
     private let roots: [String]
-    private var stream: FSEventStreamRef?
-    private var generation = 0
+    private let queue = DispatchQueue(label: "RocketUp.app-index", qos: .utility)
+    private var watchers: [String: DispatchSourceFileSystemObject] = [:]
+    private var scanScheduled = false
     var changed: (() -> Void)?
+
     init(roots: [String] = ["/Applications", userHome + "/Applications", "/System/Applications", "/System/Library/CoreServices/Applications"]) {
         self.roots = roots.map { URL(fileURLWithPath: $0).standardizedFileURL.resolvingSymlinksInPath().path }
-        var context = FSEventStreamContext(version: 0, info: Unmanaged.passUnretained(self).toOpaque(), retain: nil, release: nil, copyDescription: nil)
-        let watchPaths = Set(self.roots.map { root -> String in
-            var path = root
-            while !FileManager.default.fileExists(atPath: path) && path != "/" { path = (path as NSString).deletingLastPathComponent }
-            return path
-        })
-        let paths = Array(watchPaths) as CFArray
-        stream = FSEventStreamCreate(nil, { _, info, _, eventPaths, _, _ in
-            guard let info else { return }
-            let index = Unmanaged<Index>.fromOpaque(info).takeUnretainedValue()
-            let paths = unsafeBitCast(eventPaths, to: NSArray.self) as? [String] ?? []
-            if paths.contains(where: { path in index.roots.contains { path == $0 || path.hasPrefix($0 + "/") || $0.hasPrefix(path + "/") } }) { index.rebuild() }
-        }, &context, paths, FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.1, FSEventStreamCreateFlags(kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagWatchRoot | kFSEventStreamCreateFlagFileEvents))
-        if let stream { FSEventStreamSetDispatchQueue(stream, DispatchQueue.main); FSEventStreamStart(stream) }
-        rebuild()
+        queue.async { [weak self] in self?.scan() }
     }
-    deinit { if let stream { FSEventStreamStop(stream); FSEventStreamInvalidate(stream); FSEventStreamRelease(stream) } }
-    func rebuild() {
-        generation += 1
-        let revision = generation, roots = self.roots
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            var found: [AppEntry] = []
-            for root in roots {
-                var directories = [URL(fileURLWithPath: root)]
-                while let directory = directories.popLast() {
-                    guard let children = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey]) else { continue }
-                    for url in children {
-                        if url.pathExtension.lowercased() != "app" {
-                            if let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]), values.isDirectory == true, values.isSymbolicLink != true { directories.append(url) }
-                            continue
-                        }
-                        // Let macOS classify apps: Passwords, for example, has package type XPC!.
-                        guard (try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.isApplicationKey]))?.isApplication == true, let bundle = Bundle(url: url), let executable = bundle.executableURL, FileManager.default.fileExists(atPath: executable.path) else { continue }
-                        let display = FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "", options: [.anchored, .backwards, .caseInsensitive])
-                        let names = [display, bundle.localizedInfoDictionary?["CFBundleDisplayName"] as? String, bundle.localizedInfoDictionary?["CFBundleName"] as? String, bundle.infoDictionary?["CFBundleDisplayName"] as? String, bundle.infoDictionary?["CFBundleName"] as? String, url.deletingPathExtension().lastPathComponent].compactMap { $0 }.filter { !$0.isEmpty }
-                        found.append(AppEntry(url: url, name: display, names: names, local: root == userHome + "/Applications", icon: NSWorkspace.shared.icon(forFile: url.path)))
+
+    private func scan() {
+        var watched = Set<String>()
+        var found: [AppEntry] = []
+        for root in roots {
+            var ancestor = root
+            while !FileManager.default.fileExists(atPath: ancestor) && ancestor != "/" {
+                ancestor = (ancestor as NSString).deletingLastPathComponent
+            }
+            if ancestor != root { watch(ancestor, keeping: &watched) }
+            var directories = [URL(fileURLWithPath: root)]
+            while let directory = directories.popLast() {
+                watch(directory.path, keeping: &watched)
+                guard let children = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey]) else { continue }
+                for url in children {
+                    if url.pathExtension.lowercased() != "app" {
+                        if let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]), values.isDirectory == true, values.isSymbolicLink != true { directories.append(url) }
+                        continue
                     }
+                    // Let macOS classify apps: Passwords, for example, has package type XPC!.
+                    guard (try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.isApplicationKey]))?.isApplication == true, let bundle = Bundle(url: url), let executable = bundle.executableURL, FileManager.default.fileExists(atPath: executable.path) else {
+                        // A copy can create the bundle directory before its metadata or executable.
+                        for suffix in ["", "Contents", "Contents/MacOS"] {
+                            watch(url.appendingPathComponent(suffix).path, keeping: &watched)
+                        }
+                        continue
+                    }
+                    let display = FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "", options: [.anchored, .backwards, .caseInsensitive])
+                    let names = [display, bundle.localizedInfoDictionary?["CFBundleDisplayName"] as? String, bundle.localizedInfoDictionary?["CFBundleName"] as? String, bundle.infoDictionary?["CFBundleDisplayName"] as? String, bundle.infoDictionary?["CFBundleName"] as? String, url.deletingPathExtension().lastPathComponent].compactMap { $0 }.filter { !$0.isEmpty }
+                    found.append(AppEntry(url: url, name: display, names: names, local: root == userHome + "/Applications", icon: NSWorkspace.shared.icon(forFile: url.path)))
                 }
             }
-            let counts = Dictionary(grouping: found, by: { normalized($0.name) }).mapValues(\.count)
-            for i in found.indices { found[i].duplicate = (counts[normalized(found[i].name)] ?? 0) > 1 }
-            DispatchQueue.main.async { guard let self, revision == self.generation else { return }; self.entries = found; self.changed?() }
         }
+        let counts = Dictionary(grouping: found, by: { normalized($0.name) }).mapValues(\.count)
+        for i in found.indices { found[i].duplicate = (counts[normalized(found[i].name)] ?? 0) > 1 }
+        for path in watchers.keys where !watched.contains(path) {
+            watchers.removeValue(forKey: path)?.cancel()
+        }
+        DispatchQueue.main.async { [weak self] in
+            self?.entries = found
+            self?.changed?()
+        }
+    }
+
+    private func watch(_ path: String, keeping watched: inout Set<String>) {
+        watched.insert(path)
+        guard watchers[path] == nil else { return }
+        let fd = open(path, O_EVTONLY | O_DIRECTORY | O_CLOEXEC)
+        guard fd >= 0 else { return }
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .delete, .revoke], queue: queue)
+        source.setEventHandler { [weak self] in
+            guard let self, let source = self.watchers[path], source.handle == UInt(fd), !source.isCancelled else { return }
+            if !source.data.intersection([.rename, .delete, .revoke]).isEmpty {
+                self.watchers.removeValue(forKey: path)?.cancel()
+            }
+            self.scheduleScan()
+        }
+        source.setCancelHandler { close(fd) }
+        watchers[path] = source
+        source.resume()
+    }
+
+    private func scheduleScan() {
+        guard !scanScheduled else { return }
+        scanScheduled = true
+        queue.asyncAfter(deadline: .now() + .milliseconds(100)) { [weak self] in
+            self?.scanScheduled = false
+            self?.scan()
+        }
+    }
+
+    deinit {
+        for source in watchers.values { source.cancel() }
     }
 }
 
